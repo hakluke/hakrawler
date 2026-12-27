@@ -28,6 +28,12 @@ Send all requests through a proxy:
 cat urls.txt | hakrawler -proxy http://localhost:8080
 ```
 
+The `PROXY` environment variable is used when `-proxy` is omitted:
+
+```
+PROXY=http://localhost:8080 cat urls.txt | hakrawler
+```
+
 Include subdomains:
 
 ```

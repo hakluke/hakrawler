@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,17 @@ import (
 
 	"github.com/gocolly/colly/v2"
 )
+
+// contextTransport applies a crawl context to every request, including
+// Colly's robots.txt fetches which otherwise ignore Collector.Context.
+type contextTransport struct {
+	base http.RoundTripper
+	ctx  context.Context
+}
+
+func (t *contextTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return t.base.RoundTrip(req.Clone(t.ctx))
+}
 
 type Result struct {
 	Source string
@@ -51,10 +63,14 @@ func main() {
 	if *proxy != "" {
 		os.Setenv("PROXY", *proxy)
 	}
-	proxyURL, _ := url.Parse(os.Getenv("PROXY"))
+	proxyURL, err := resolveProxy(*proxy)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error parsing proxy URL:", err)
+		os.Exit(1)
+	}
 
 	// Convert the headers input to a usable map (or die trying)
-	err := parseHeaders(*rawHeaders)
+	err = parseHeaders(*rawHeaders)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Error parsing headers:", err)
 		os.Exit(1)
@@ -109,7 +125,7 @@ func main() {
 			// if -subs is present, use regex to filter out subdomains in scope.
 			if *subsInScope {
 				c.AllowedDomains = nil
-				c.URLFilters = []*regexp.Regexp{regexp.MustCompile(".*(\\.|\\/\\/)" + strings.ReplaceAll(hostname, ".", "\\.") + "((#|\\/|\\?).*)?")}
+				c.URLFilters = []*regexp.Regexp{subsScopeFilter(hostname)}
 			}
 
 			// If `-dr` flag provided, do not follow HTTP redirects.
@@ -142,54 +158,7 @@ func main() {
 				printResult(e.Attr("action"), "form", *showSource, *showWhere, *showJson, results, e)
 			})
 
-			// add the custom headers
-			if headers != nil {
-				c.OnRequest(func(r *colly.Request) {
-					for header, value := range headers {
-						r.Headers.Set(header, value)
-					}
-				})
-			}
-
-			if *proxy != "" {
-				// Skip TLS verification for proxy, if -insecure specified
-				c.WithTransport(&http.Transport{
-					Proxy:           http.ProxyURL(proxyURL),
-					TLSClientConfig: &tls.Config{InsecureSkipVerify: *insecure},
-				})
-			} else {
-				// Skip TLS verification if -insecure flag is present
-				c.WithTransport(&http.Transport{
-					TLSClientConfig: &tls.Config{InsecureSkipVerify: *insecure},
-				})
-			}
-
-			if *timeout == -1 {
-				// Start scraping
-				c.Visit(url)
-				// Wait until threads are finished
-				c.Wait()
-			} else {
-				finished := make(chan int, 1)
-
-				go func() {
-					// Start scraping
-					c.Visit(url)
-					// Wait until threads are finished
-					c.Wait()
-					finished <- 0
-				}()
-
-				select {
-				case _ = <-finished: // the crawling finished before the timeout
-					close(finished)
-					continue
-				case <-time.After(time.Duration(*timeout) * time.Second): // timeout reached
-					log.Println("[timeout] " + url)
-					continue
-
-				}
-			}
+			crawlWithTimeout(c, url, *timeout, *insecure, proxyURL)
 
 		}
 		if err := s.Err(); err != nil {
@@ -241,6 +210,96 @@ func parseHeaders(rawHeaders string) error {
 		}
 	}
 	return nil
+}
+
+// crawlWithTimeout visits rawURL and waits for the collector to finish.
+// When timeout is set, the crawl is cancelled and drained before returning.
+func crawlWithTimeout(c *colly.Collector, rawURL string, timeout int, insecure bool, proxyURL *url.URL) {
+	var crawlCtx context.Context
+	if timeout != -1 {
+		var cancel context.CancelFunc
+		crawlCtx, cancel = context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+		defer cancel()
+		c.Context = crawlCtx
+	}
+
+	c.OnRequest(func(r *colly.Request) {
+		if crawlCtx != nil && crawlCtx.Err() != nil {
+			r.Abort()
+			return
+		}
+		if headers != nil {
+			for header, value := range headers {
+				r.Headers.Set(header, value)
+			}
+		}
+	})
+
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: insecure},
+	}
+	if proxyURL != nil {
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
+	if crawlCtx != nil {
+		c.WithTransport(&contextTransport{base: transport, ctx: crawlCtx})
+	} else {
+		c.WithTransport(transport)
+	}
+
+	if timeout == -1 {
+		c.Visit(rawURL)
+		c.Wait()
+		return
+	}
+
+	finished := make(chan struct{})
+	go func() {
+		c.Visit(rawURL)
+		c.Wait()
+		close(finished)
+	}()
+
+	select {
+	case <-finished: // the crawling finished before the timeout
+	case <-crawlCtx.Done(): // timeout reached
+		log.Println("[timeout] " + rawURL)
+		<-finished
+	}
+}
+
+// resolveProxy returns the proxy URL from -proxy, falling back to PROXY.
+func resolveProxy(flagProxy string) (*url.URL, error) {
+	raw := flagProxy
+	if raw == "" {
+		raw = os.Getenv("PROXY")
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	return parseProxyURL(raw)
+}
+
+// parseProxyURL validates that raw is an absolute proxy URL with a host.
+func parseProxyURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("%q must include a scheme and host", raw)
+	}
+	return u, nil
+}
+
+// subsScopeFilter matches only the target host and its subdomains.
+func subsScopeFilter(hostname string) *regexp.Regexp {
+	quoted := regexp.QuoteMeta(hostname)
+	hostPattern := `(?:[^./?#]+\.)*` + quoted
+	if strings.Contains(hostname, ":") {
+		hostPattern = regexp.QuoteMeta("[" + hostname + "]")
+	}
+	return regexp.MustCompile(`(?i)^https?://` + hostPattern + `(?::[0-9]+)?(?:[/?#]|$)`)
 }
 
 // extractHostname() extracts the hostname from a URL and returns it
