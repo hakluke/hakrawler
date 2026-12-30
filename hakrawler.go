@@ -60,6 +60,11 @@ func main() {
 
 	flag.Parse()
 
+	if err := validateFlags(*threads, *timeout, *maxSize); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
 	if *proxy != "" {
 		os.Setenv("PROXY", *proxy)
 	}
@@ -186,6 +191,22 @@ func main() {
 	if !urlsFound {
 		fmt.Fprintln(os.Stderr, "No URLs were found. This usually happens when a domain is specified (https://example.com), but it redirects to a subdomain (https://www.example.com). The subdomain is not included in the scope, so the no URLs are printed. In order to overcome this, either specify the final URL in the redirect chain or use the -subs option to include subdomains.")
 	}
+}
+
+// validateFlags rejects flag values that cannot work. A negative thread
+// count used to panic when the results channel was made with that size,
+// and a timeout or size of 0 or below -1 made every crawl fail at once.
+func validateFlags(threads, timeout, maxSize int) error {
+	if threads < 1 {
+		return fmt.Errorf("threads (-t) must be at least 1, got %d", threads)
+	}
+	if timeout != -1 && timeout < 1 {
+		return fmt.Errorf("timeout must be -1 (no timeout) or at least 1 second, got %d", timeout)
+	}
+	if maxSize != -1 && maxSize < 1 {
+		return fmt.Errorf("size must be -1 (no limit) or at least 1 KB, got %d", maxSize)
+	}
+	return nil
 }
 
 // parseHeaders does validation of headers input and saves it to a formatted map.

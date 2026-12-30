@@ -292,3 +292,24 @@ func runHakrawler(t *testing.T, args []string, stdin string, env []string) (stri
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
+
+// Invalid flag values must give a clear error, not a panic. A negative
+// thread count used to panic when making the results channel.
+func TestInvalidFlagValues(t *testing.T) {
+	for _, args := range [][]string{
+		{"-t", "-1"},
+		{"-t", "0"},
+		{"-timeout", "0"},
+		{"-timeout", "-2"},
+		{"-size", "0"},
+		{"-size", "-2"},
+	} {
+		out, err := runHakrawler(t, args, "https://example.com\n", directEnv())
+		if err == nil {
+			t.Errorf("%v: expected an error, got success:\n%s", args, out)
+		}
+		if strings.Contains(out, "panic") {
+			t.Errorf("%v: panicked:\n%s", args, out)
+		}
+	}
+}
