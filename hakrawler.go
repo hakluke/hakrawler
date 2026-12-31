@@ -158,6 +158,21 @@ func main() {
 				printResult(e.Attr("action"), "form", *showSource, *showWhere, *showJson, results, e)
 			})
 
+			c.OnHTML("meta[http-equiv]", func(e *colly.HTMLElement) {
+				if !strings.EqualFold(strings.TrimSpace(e.Attr("http-equiv")), "refresh") {
+					return
+				}
+				target := refreshTarget(e.Attr("content"))
+				if target == "" {
+					return
+				}
+				abs_link := e.Request.AbsoluteURL(target)
+				if strings.Contains(abs_link, url) || !*inside {
+					printResult(target, "meta", *showSource, *showWhere, *showJson, results, e)
+					e.Request.Visit(target)
+				}
+			})
+
 			crawlWithTimeout(c, url, *timeout, *insecure, proxyURL)
 
 		}
@@ -290,6 +305,16 @@ func parseProxyURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("%q must include a scheme and host", raw)
 	}
 	return u, nil
+}
+
+var refreshURLPattern = regexp.MustCompile(`(?i)^\s*[0-9]*\.?[0-9]*\s*[;,]?\s*url\s*=\s*(.+?)\s*$`)
+
+func refreshTarget(content string) string {
+	m := refreshURLPattern.FindStringSubmatch(content)
+	if m == nil {
+		return ""
+	}
+	return strings.TrimSpace(strings.Trim(m[1], `"'`))
 }
 
 // subsScopeFilter matches only the target host and its subdomains.

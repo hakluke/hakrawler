@@ -278,6 +278,33 @@ func TestDefaultCrawlFindsLinks(t *testing.T) {
 	}
 }
 
+func TestMetaRefreshIsFollowed(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/robots.txt":
+			http.NotFound(w, r)
+		case "/":
+			fmt.Fprint(w, `<html><head><meta http-equiv="Refresh" content="0; URL='/home'"></head></html>`)
+		case "/home":
+			fmt.Fprint(w, `<html><a href="/from-refresh">next</a></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer target.Close()
+
+	out, err := runHakrawler(t, []string{"-d", "2"}, target.URL+"/\n", directEnv())
+	if err != nil {
+		t.Fatalf("hakrawler failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, target.URL+"/home") {
+		t.Fatalf("expected meta refresh target in output:\n%s", out)
+	}
+	if !strings.Contains(out, target.URL+"/from-refresh") {
+		t.Fatalf("expected links on the meta refresh target in output:\n%s", out)
+	}
+}
+
 func directEnv() []string {
 	return append(os.Environ(), "PROXY=")
 }
